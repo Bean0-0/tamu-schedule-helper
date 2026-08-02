@@ -60,6 +60,12 @@ link, so you can check Anex by hand.
   unambiguous, so `Chakrabortty, Abhishek` never collides with `CHAKRABORTY S`.
 
 ## Troubleshooting
+**RMP shows but every course says `no grades`** -- fixed in 0.9.0. The Current
+Schedule page (`/terms/<term>/currentschedule`) loads a different API envelope than
+the options page, so the script never learned the subject/number and therefore never
+queried Anex. It now walks any `/api/` JSON for sections instead of hardcoding
+`regblocks` + `term-data`, and falls back to reading Subject/Course off the table row.
+
 **Everything says `grades ?`** -- the extension blocked the request to `anex.us`.
 Allow it, then run *Clear cached RMP/Anex data* from the extension's menu on the
 scheduler page. Failed lookups are cached for only 10 minutes (successes for 7

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Aggie Schedule Builder Helper (RMP + Anex grades)
 // @namespace    https://github.com/Bean0-0/tamu-schedule-helper
-// @version      0.8.1
+// @version      0.9.1
 // @description  Injects RateMyProfessors ratings and Anex grade distributions into TAMU Schedule Builder
 // @author       Bean0-0
 // @match        https://tamu.collegescheduler.com/*
@@ -53,7 +53,7 @@
     },
   };
 
-  const VERSION = '0.8.1';
+  const VERSION = '0.9.1';
 
   if (typeof GM_registerMenuCommand === 'function') {
     GM_registerMenuCommand('Clear cached RMP/Anex data', () => {
@@ -245,23 +245,46 @@
     return [];
   }
 
+  // Any /api/ payload may carry sections: /regblocks, /term-data, /currentschedule,
+  // ... all use different envelopes, so walk the JSON instead of hardcoding shapes.
   function absorb(url, text) {
-    if (!/\/api\/.*regblocks|\/api\/term-data/.test(url)) return;
+    if (!url.includes('/api/')) return;
     let d; try { d = JSON.parse(text); } catch (e) { return; }
-    const list = d.sections || d.currentSections || [];
     const m = /subjects\/([A-Z]+)\/courses\/([0-9A-Z]+)/i.exec(url);
-    for (const s of list) {
-      if (!s.registrationNumber) continue;
-      const subject = s.subject || s.subjectId || (m && m[1]) || '';
-      const number  = s.course  || (m && m[2]) || '';
-      const names   = instructorNames(s.instructor);
-      sections.set(String(s.registrationNumber), { subject, number, instructors: names });
-      for (const n of names) {
-        // name -> course, so a decorated cell can be resolved without a CRN nearby
-        if (subject && number) instructorCourse.set(n.trim(), { subject, number });
+    const seen = new Set();
+    let found = 0;
+
+    // app-data also ships a LABELS object shaped exactly like a section
+    // ({registrationNumber:'CRN #', subject:'Subject', instructor:'Instructor'}),
+    // so validate the values, not just the presence of the keys.
+    const isCrn  = (v) => /^\d{3,6}$/.test(String(v));
+    const isSubj = (v) => /^[A-Z]{2,5}$/.test(String(v || ''));
+    const isNum  = (v) => /^\d{3,4}[A-Z]?$/.test(String(v || ''));
+
+    const take = (o) => {
+      const subject = o.subject || o.subjectId || (m && m[1]) || '';
+      const number  = o.course  || o.courseNumber || (m && m[2]) || '';
+      if (!isSubj(subject) || !isNum(number)) return;
+      const names = instructorNames(o.instructor || o.instructors)
+        .filter(n => /[a-z]/.test(n) && /[ ,]/.test(n));   // real names, not "Instructor"
+      sections.set(String(o.registrationNumber), { subject, number, instructors: names });
+      for (const n of names) instructorCourse.set(n.trim(), { subject, number });
+      found++;
+    };
+
+    (function walk(node, depth) {
+      if (!node || typeof node !== 'object' || depth > 8 || seen.has(node)) return;
+      seen.add(node);
+      if (Array.isArray(node)) { for (const x of node) walk(x, depth + 1); return; }
+      if (isCrn(node.registrationNumber) && (node.instructor || node.instructors || node.subject)) take(node);
+      for (const k in node) {
+        const v = node[k];
+        if (v && typeof v === 'object') walk(v, depth + 1);
       }
-    }
-    log('absorbed', sections.size, 'sections,', instructorCourse.size, 'instructors');
+    })(d, 0);
+
+    if (found) log('absorbed', found, 'from', url.split('?')[0],
+                   '->', sections.size, 'sections,', instructorCourse.size, 'instructors');
   }
 
   const origFetch = window.fetch;
@@ -447,6 +470,30 @@
       const ctx = /([A-Z]{2,4})\s*[- ]?\s*(\d{3}[A-Z]?)/.exec(box ? box.textContent : '');
       decorate(el, t, ctx && ctx[1], ctx && ctx[2]);
     }
+  }
+
+  const COURSE_RE = /([A-Z]{2,4})\s*[- ]?\s*(\d{3}[A-Z]?)/;
+
+  // "Instructor: X" usually sits in a details row BELOW the row holding the CRN and
+  // the Subject/Course cells, so walk this row then its previous siblings.
+  function courseFromDom(el) {
+    const row = el.closest('tr');
+    const scan = (n) => {
+      if (!n) return null;
+      if (n.dataset && n.dataset.tshCrn) {
+        const info = sections.get(n.dataset.tshCrn);
+        if (info && info.subject && info.number) return info;
+      }
+      const mm = COURSE_RE.exec(n.textContent || '');
+      return mm ? { subject: mm[1], number: mm[2] } : null;
+    };
+    let hit = scan(row);
+    let prev = row && row.previousElementSibling;
+    for (let i = 0; !hit && prev && i < 4; i++, prev = prev.previousElementSibling) hit = scan(prev);
+    if (hit) return hit;
+    const box = el.closest('li,article,section,form,div');
+    const mm = COURSE_RE.exec(box ? box.textContent : '');
+    return mm ? { subject: mm[1], number: mm[2] } : null;
   }
 
   let pending;
