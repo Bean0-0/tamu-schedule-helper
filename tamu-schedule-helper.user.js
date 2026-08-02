@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Aggie Schedule Builder Helper (RMP + Anex grades)
-// @namespace    https://github.com/benjaminn/tamu-scheduler
+// @namespace    https://github.com/Bean0-0/tamu-schedule-helper
 // @version      0.6.3
 // @description  Injects RateMyProfessors ratings and Anex grade distributions into TAMU Schedule Builder
-// @author       benjaminn
+// @author       Bean0-0
 // @match        https://tamu.collegescheduler.com/*
 // @connect      ratemyprofessors.com
 // @connect      www.ratemyprofessors.com
@@ -11,6 +11,9 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @downloadURL  https://raw.githubusercontent.com/Bean0-0/tamu-schedule-helper/main/tamu-schedule-helper.user.js
+// @updateURL    https://raw.githubusercontent.com/Bean0-0/tamu-schedule-helper/main/tamu-schedule-helper.user.js
+// @supportURL   https://github.com/Bean0-0/tamu-schedule-helper/issues
 // @run-at       document-start
 // ==/UserScript==
 
