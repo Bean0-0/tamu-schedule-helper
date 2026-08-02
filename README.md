@@ -7,6 +7,13 @@ Works in **Violentmonkey** and Tampermonkey (both implement `GM_xmlhttpRequest`,
 `GM_setValue/GM_getValue` and `@connect`).
 
 ## Install
+0. **Chrome/Brave/Edge 138+ only: turn on "Allow User Scripts".**
+   Go to `chrome://extensions/?id=<extension id>` (Violentmonkey is
+   `jinjaccalgkegednnccohejagnlnfdag`) and enable **Allow User Scripts**.
+   Chromium now gates the `chrome.userScripts` API behind this switch, and
+   without it Violentmonkey installs scripts but injects nothing. Chrome warns
+   that userscripts are unreviewed code -- that is inherent to any userscript
+   manager; only enable it if you accept running scripts you have read.
 1. Violentmonkey (or Tampermonkey) extension in your browser.
 2. Dashboard -> **+** / "New script" -> paste the file -> save.
 3. On first badge render the extension asks to allow `ratemyprofessors.com` and
@@ -60,6 +67,14 @@ link, so you can check Anex by hand.
   unambiguous, so `Chakrabortty, Abhishek` never collides with `CHAKRABORTY S`.
 
 ## Troubleshooting
+**Nothing appears at all** -- "Allow User Scripts" is off (see install step 0), or
+the console does not print `[helper] vX.Y.Z active`.
+
+**Old behaviour persists after updating** -- check for duplicate installs. Installing
+the same script from different URLs leaves several copies enabled at once and an
+old one can paint its badges first. Violentmonkey dashboard -> delete every copy
+but the newest.
+
 **RMP shows but every course says `no grades`** -- fixed in 0.9.0. The Current
 Schedule page (`/terms/<term>/currentschedule`) loads a different API envelope than
 the options page, so the script never learned the subject/number and therefore never

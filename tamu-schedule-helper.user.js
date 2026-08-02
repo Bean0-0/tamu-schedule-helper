@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Aggie Schedule Builder Helper (RMP + Anex grades)
 // @namespace    https://github.com/Bean0-0/tamu-schedule-helper
-// @version      0.9.1
+// @version      0.11.0
 // @description  Injects RateMyProfessors ratings and Anex grade distributions into TAMU Schedule Builder
 // @author       Bean0-0
 // @match        https://tamu.collegescheduler.com/*
@@ -12,6 +12,8 @@
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_setClipboard
+// @grant        unsafeWindow
 // @downloadURL  https://raw.githubusercontent.com/Bean0-0/tamu-schedule-helper/main/tamu-schedule-helper.user.js
 // @updateURL    https://raw.githubusercontent.com/Bean0-0/tamu-schedule-helper/main/tamu-schedule-helper.user.js
 // @supportURL   https://github.com/Bean0-0/tamu-schedule-helper/issues
@@ -53,7 +55,7 @@
     },
   };
 
-  const VERSION = '0.9.1';
+  const VERSION = '0.11.0';
 
   if (typeof GM_registerMenuCommand === 'function') {
     GM_registerMenuCommand('Clear cached RMP/Anex data', () => {
@@ -87,6 +89,41 @@
         lines.push('RMP  : BLOCKED/FAILED -> ' + e);
       }
       alert(lines.join(String.fromCharCode(10)));
+    });
+  }
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('Copy diagnostics', async () => {
+      const L = [];
+      L.push('helper v' + VERSION);
+      L.push('url: ' + location.pathname);
+      L.push('sandbox: unsafeWindow ' +
+             (typeof unsafeWindow !== 'undefined' ? 'available' : 'MISSING') +
+             ', hooked page fetch: ' + (W !== window));
+      L.push('absorbed: ' + sections.size + ' sections, ' + instructorCourse.size + ' instructors');
+      L.push('badges on page: ' + document.querySelectorAll('.tsh').length);
+      const names = [...instructorCourse.entries()].slice(0, 5)
+        .map(([k, v]) => k + ' -> ' + v.subject + ' ' + v.number);
+      L.push('sample map: ' + (names.join(' | ') || '(EMPTY - API responses were never seen)'));
+      for (const b of [...document.querySelectorAll('.tsh')].slice(0, 6)) {
+        const a = b.querySelector('a');
+        L.push('  badge: ' + b.textContent.trim().slice(0, 46) +
+               '  link=' + (a ? a.getAttribute('href') : 'none'));
+      }
+      if (!sections.size) {
+        const who = [...document.querySelectorAll('td,span,div,p,li')]
+          .filter(e => !e.children.length && /^[A-Z][A-Za-z'.\- ]+,\s*[A-Z]/.test(e.textContent.trim()))
+          .slice(0, 3);
+        for (const e of who) {
+          const c = courseFromDom(e);
+          L.push('  domFallback: "' + e.textContent.trim().slice(0, 30) + '" -> ' +
+                 (c ? c.subject + ' ' + c.number : 'NO COURSE FOUND'));
+        }
+      }
+      const out = L.join(String.fromCharCode(10));
+      console.log(out);
+      if (typeof GM_setClipboard === 'function') { GM_setClipboard(out); alert('Diagnostics copied to clipboard.' + String.fromCharCode(10) + String.fromCharCode(10) + out); }
+      else alert(out);
     });
   }
 
@@ -287,8 +324,14 @@
                    '->', sections.size, 'sections,', instructorCourse.size, 'instructors');
   }
 
-  const origFetch = window.fetch;
-  window.fetch = async function (...args) {
+  // With @grant, Violentmonkey/Tampermonkey run this in a sandbox whose `window`
+  // is NOT the page's. Hooking window.fetch there wraps a copy the SPA never calls,
+  // so nothing is ever absorbed. unsafeWindow is the real page object.
+  const W = (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
+
+  try {
+  const origFetch = W.fetch;
+  W.fetch = async function (...args) {
     const res = await origFetch.apply(this, args);
     try {
       const url = typeof args[0] === 'string' ? args[0] : args[0].url;
@@ -297,11 +340,36 @@
     return res;
   };
 
-  const origOpen = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function (m, u, ...rest) {
+  const origOpen = W.XMLHttpRequest.prototype.open;
+  W.XMLHttpRequest.prototype.open = function (m, u, ...rest) {
     this.addEventListener('load', () => { try { absorb(u, this.responseText); } catch (e) {} });
     return origOpen.call(this, m, u, ...rest);
   };
+  } catch (e) {
+    // In a userscript sandbox `window` is not the page object; patching it can throw
+    // outright. Losing the hooks is fine -- pull() below fetches the same data.
+    console.warn('[helper] could not hook page network, using direct API calls', e);
+  }
+
+  // Do not depend on intercepting the SPA. Ask the same API ourselves: the session
+  // cookie rides along, and this works no matter which view the user opened.
+  async function pull() {
+    const m = /\/terms\/([^/]+)/.exec(location.pathname);
+    if (!m) return;
+    const term = m[1];
+    const urls = [
+      '/api/terms/' + term + '/currentschedule',
+      '/api/term-data/' + term,
+    ];
+    for (const u of urls) {
+      try {
+        const r = await fetch(u, { credentials: 'same-origin', headers: { Referer: location.href } });
+        if (r.ok) absorb(u, await r.text());
+      } catch (e) { log('pull failed', u, e); }
+    }
+    log('after pull:', sections.size, 'sections,', instructorCourse.size, 'instructors');
+    scan();
+  }
 
   // ---------------------------------------------------------------- UI
   // @run-at document-start means head/documentElement may not exist yet, so this
@@ -491,9 +559,14 @@
     let prev = row && row.previousElementSibling;
     for (let i = 0; !hit && prev && i < 4; i++, prev = prev.previousElementSibling) hit = scan(prev);
     if (hit) return hit;
-    const box = el.closest('li,article,section,form,div');
-    const mm = COURSE_RE.exec(box ? box.textContent : '');
-    return mm ? { subject: mm[1], number: mm[2] } : null;
+    // climb outward; the instructor line often sits in a tiny wrapper that holds no
+    // course text at all, so one closest() call is not enough
+    let box = el.parentElement;
+    for (let i = 0; box && i < 10; i++, box = box.parentElement) {
+      const mm = COURSE_RE.exec(box.textContent || '');
+      if (mm) return { subject: mm[1], number: mm[2] };
+    }
+    return null;
   }
 
   let pending;
@@ -503,6 +576,7 @@
   });
 
   function boot() {
+    pull();
     addStyle(CSS);
     observer.observe(document.body, { childList: true, subtree: true });
     scan();
