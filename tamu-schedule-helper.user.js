@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Aggie Schedule Builder Helper (RMP + Anex grades)
 // @namespace    https://github.com/Bean0-0/tamu-schedule-helper
-// @version      0.8.0
+// @version      0.8.1
 // @description  Injects RateMyProfessors ratings and Anex grade distributions into TAMU Schedule Builder
 // @author       Bean0-0
 // @match        https://tamu.collegescheduler.com/*
@@ -53,12 +53,44 @@
     },
   };
 
+  const VERSION = '0.8.1';
+
   if (typeof GM_registerMenuCommand === 'function') {
     GM_registerMenuCommand('Clear cached RMP/Anex data', () => {
       cache.clear();
       location.reload();
     });
+    GM_registerMenuCommand('Test Anex + RMP connections', async () => {
+      const lines = ['helper v' + VERSION, ''];
+      try {
+        const a = await gm({
+          method: 'POST', url: 'https://anex.us/grades/getData/', timeout: 20000,
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          data: 'dept=MMET&number=181',
+        });
+        let n = -1;
+        try { n = (JSON.parse(a.responseText).classes || []).length; } catch (e) {}
+        lines.push('Anex : HTTP ' + a.status + ', ' + n + ' records parsed');
+        if (n <= 0) lines.push('       body: ' + String(a.responseText).slice(0, 120));
+      } catch (e) {
+        lines.push('Anex : BLOCKED/FAILED -> ' + e);
+        lines.push('       allow anex.us for this script in the extension settings');
+      }
+      try {
+        const r = await gm({
+          method: 'POST', url: 'https://www.ratemyprofessors.com/graphql', timeout: 15000,
+          headers: { 'Content-Type': 'application/json', 'Authorization': RMP_AUTH },
+          data: JSON.stringify({ query: '{__typename}', variables: {} }),
+        });
+        lines.push('RMP  : HTTP ' + r.status);
+      } catch (e) {
+        lines.push('RMP  : BLOCKED/FAILED -> ' + e);
+      }
+      alert(lines.join(String.fromCharCode(10)));
+    });
   }
+
+  console.info('[helper] v' + VERSION + ' active');
 
   const gm = (opts) => new Promise((res, rej) =>
     GM_xmlhttpRequest({ ...opts, onload: res, onerror: rej, ontimeout: rej }));
