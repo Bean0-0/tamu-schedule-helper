@@ -99,6 +99,45 @@ highest average GPA. The search is capped at 40 000 complete schedules and yield
 event loop every 4 000, so the tab stays responsive; narrow the filters for an
 exhaustive run.
 
+## Full-classes toggle (v0.14.0)
+
+A **Full classes: ON/OFF** pill sits in the bottom-right corner of every Schedule
+Builder page (also on the menu as *Toggle full classes*).
+
+It flips the real server-side **Course Status** setting -- the one normally buried under
+*options -> Change Course Status -> radio -> Save*:
+
+| Status | Effect |
+|---|---|
+| `OpenOnly` | full sections are hidden and disabled everywhere |
+| `OpenAndFull` | full sections show up in search, filters, and the site's own generator |
+
+Because it is the genuine setting, the *site's* schedule generator honours it -- not just
+this script. Flipping it to `OpenAndFull` clears every `"The course is full."` disable
+server-side (verified: 109/109 PHYS 207 blocks went from disabled to enabled).
+
+The page reloads after switching, since the SPA caches the old status in its store.
+
+### How the write works
+
+Writes to `/api/coursestatuses/{id}/selected` need an anti-CSRF header. The `XSRF-TOKEN`
+cookie is HttpOnly, so a script cannot read it -- but the page shell renders a hidden
+`<input name="__RequestVerificationToken">` holding a usable token:
+
+```js
+headers: { 'X-XSRF-TOKEN': document.querySelector('input[name=__RequestVerificationToken]').value,
+           'X-Requested-With': 'XMLHttpRequest' }
+```
+
+Without it the PUT returns 403; with it, 204.
+
+### What this does NOT unlock
+
+Sections disabled with `"Course is locked"` -- that means you are already registered in
+that course, so the site pins your section. That flag is derived server-side from your
+enrollment; rewriting the generate request was tested and the server still returned zero
+alternative sections. Use the generator panel for those.
+
 ## Troubleshooting
 **Nothing appears at all** -- "Allow User Scripts" is off (see install step 0).
 Symptom: the script is listed and enabled in Violentmonkey, but the page console

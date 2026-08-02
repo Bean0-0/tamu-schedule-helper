@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Aggie Schedule Builder Helper (RMP + Anex grades)
 // @namespace    https://github.com/Bean0-0/tamu-schedule-helper
-// @version      0.13.0
+// @version      0.14.0
 // @description  RMP + Anex grades in TAMU Schedule Builder, plus a schedule generator that ignores locked/full sections
 // @author       Bean0-0
 // @match        https://tamu.collegescheduler.com/*
@@ -55,7 +55,7 @@
     },
   };
 
-  const VERSION = '0.13.0';
+  const VERSION = '0.14.0';
 
   if (typeof GM_registerMenuCommand === 'function') {
     GM_registerMenuCommand('Clear cached RMP/Anex data', () => {
@@ -971,6 +971,105 @@
     }
   }
 
+
+  // ------------------------------------------------------------ full-class toggle
+  // "Course Status" is a server-side per-user setting: OpenOnly hides every full
+  // section from search AND from the site's own generator; OpenAndFull shows them.
+  // The site buries it under options -> Change Course Status -> radio -> Save.
+  // This fires the same PUT. Writes need the anti-CSRF token, which is NOT the
+  // HttpOnly XSRF-TOKEN cookie but the hidden __RequestVerificationToken input the
+  // page shell renders -- readable, unlike the cookie.
+  const STATUS_LABEL = { OpenOnly: 'open only', OpenAndFull: 'open + full',
+                         OpenAndFullWithWaitlistOpen: 'open + full + waitlist' };
+
+  function csrfToken() {
+    const el = document.querySelector('input[name=__RequestVerificationToken]');
+    return el ? el.value : null;
+  }
+
+  async function courseStatuses() {
+    const d = await apiJSON('/api/app-data');
+    return d.courseStatuses || [];
+  }
+
+  async function setCourseStatus(st) {
+    const tok = csrfToken();
+    if (!tok) throw new Error('no __RequestVerificationToken on this page; reload and retry');
+    const r = await fetch('/api/coursestatuses/' + encodeURIComponent(st.id) + '/selected', {
+      method: 'PUT',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+        'X-XSRF-TOKEN': tok,
+      },
+      body: JSON.stringify(Object.assign({}, st, { selected: true })),
+    });
+    if (!r.ok) throw new Error('PUT ' + st.id + ' -> HTTP ' + r.status);
+  }
+
+  const PILL_CSS = (
+    '#tshtoggle{position:fixed;right:14px;bottom:14px;z-index:2147482000;' +
+    'background:#500000;color:#fff;border:0;border-radius:999px;padding:7px 14px;' +
+    'font:600 12px/1 system-ui;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.3);opacity:.92}' +
+    '#tshtoggle:hover{opacity:1}#tshtoggle[disabled]{opacity:.6;cursor:progress}' +
+    '#tshtoggle.off{background:#57606a}'
+  );
+
+  async function refreshPill(btn) {
+    try {
+      const all = await courseStatuses();
+      const cur = all.find(s => s.selected) || {};
+      btn.dataset.cur = cur.id || '';
+      const on = cur.id !== 'OpenOnly';
+      btn.className = on ? '' : 'off';
+      btn.textContent = 'Full classes: ' + (on ? 'ON' : 'OFF');
+      btn.title = 'Course Status = ' + (STATUS_LABEL[cur.id] || cur.id || '?') +
+        '.\nClick to ' + (on ? 'hide full sections again (Open Classes Only)'
+                            : 'show full sections (Open & Full)') +
+        '.\nThis is the real site setting, so search, filters and the site\'s own ' +
+        'schedule generator all honour it.';
+      if (all.some(s => s.locked)) btn.title += '\nSome statuses are locked by the registrar.';
+    } catch (e) {
+      btn.textContent = 'Full classes: ?';
+      btn.title = 'Could not read Course Status: ' + e.message;
+    }
+  }
+
+  async function toggleFull(btn) {
+    btn.disabled = true;
+    const prev = btn.textContent;
+    btn.textContent = 'switching...';
+    try {
+      const all = await courseStatuses();
+      const cur = all.find(s => s.selected) || {};
+      const wantId = cur.id === 'OpenOnly' ? 'OpenAndFull' : 'OpenOnly';
+      const want = all.find(s => s.id === wantId);
+      if (!want) throw new Error(wantId + ' is not offered for this term');
+      if (want.locked) throw new Error(wantId + ' is locked by the registrar');
+      await setCourseStatus(want);
+      gen.blocks = null;            // seat/enabled data just changed; drop the cache
+      location.reload();            // the SPA caches the old status in its store
+    } catch (e) {
+      btn.textContent = prev;
+      btn.title = 'Failed: ' + e.message;
+      alert('Could not change Course Status: ' + e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function mountPill() {
+    if (document.getElementById('tshtoggle')) return;
+    const btn = document.createElement('button');
+    btn.id = 'tshtoggle';
+    btn.textContent = 'Full classes: ...';
+    btn.onclick = () => toggleFull(btn);
+    document.body.appendChild(btn);
+    refreshPill(btn);
+  }
+
   let pending;
   const observer = new MutationObserver(() => {
     clearTimeout(pending);
@@ -981,8 +1080,12 @@
     pull();
     addStyle(CSS);
     addStyle(PANEL_CSS);
+    addStyle(PILL_CSS);
+    mountPill();
     if (typeof GM_registerMenuCommand === 'function') {
       GM_registerMenuCommand('Generate schedules (incl. locked/full)', () => panel());
+      GM_registerMenuCommand('Toggle full classes (Course Status)',
+                             () => toggleFull(document.getElementById('tshtoggle') || document.createElement('button')));
     }
     observer.observe(document.body, { childList: true, subtree: true });
     scan();
