@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Aggie Schedule Builder Helper (RMP + Anex grades)
 // @namespace    https://github.com/Bean0-0/tamu-schedule-helper
-// @version      0.6.3
+// @version      0.8.0
 // @description  Injects RateMyProfessors ratings and Anex grade distributions into TAMU Schedule Builder
 // @author       Bean0-0
 // @match        https://tamu.collegescheduler.com/*
@@ -11,6 +11,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_registerMenuCommand
 // @downloadURL  https://raw.githubusercontent.com/Bean0-0/tamu-schedule-helper/main/tamu-schedule-helper.user.js
 // @updateURL    https://raw.githubusercontent.com/Bean0-0/tamu-schedule-helper/main/tamu-schedule-helper.user.js
 // @supportURL   https://github.com/Bean0-0/tamu-schedule-helper/issues
@@ -28,16 +29,36 @@
   const log = (...a) => DEBUG && console.log('[helper]', ...a);
 
   // ---------------------------------------------------------------- cache
+  const KEYS = 'tsh:keys';
   const cache = {
     get(k) {
       try {
         const v = JSON.parse(GM_getValue(k, 'null'));
-        if (v && Date.now() - v.t < TTL_MS) return v.d;
+        if (v && Date.now() - v.t < (v.ttl || TTL_MS)) return v.d;
       } catch (e) { /* corrupt entry */ }
       return null;
     },
-    set(k, d) { GM_setValue(k, JSON.stringify({ t: Date.now(), d })); },
+    set(k, d, ttl) {
+      GM_setValue(k, JSON.stringify({ t: Date.now(), d, ttl: ttl || TTL_MS }));
+      try {
+        const keys = JSON.parse(GM_getValue(KEYS, '[]'));
+        if (!keys.includes(k)) { keys.push(k); GM_setValue(KEYS, JSON.stringify(keys)); }
+      } catch (e) { /* ignore */ }
+    },
+    clear() {
+      try {
+        for (const k of JSON.parse(GM_getValue(KEYS, '[]'))) GM_setValue(k, 'null');
+        GM_setValue(KEYS, '[]');
+      } catch (e) { /* ignore */ }
+    },
   };
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('Clear cached RMP/Anex data', () => {
+      cache.clear();
+      location.reload();
+    });
+  }
 
   const gm = (opts) => new Promise((res, rej) =>
     GM_xmlhttpRequest({ ...opts, onload: res, onerror: rej, ontimeout: rej }));
@@ -98,34 +119,60 @@
   }
 
   // ---------------------------------------------------------------- Anex
+  const FAIL_TTL = 10 * 60 * 1000;   // retry failures in 10 min, not 7 days
+
   async function anexCourse(dept, number) {
-    const key = `anex:${dept}:${number}`;
+    const key = 'anex:' + dept + ':' + number;
     const hit = cache.get(key);
     if (hit !== null) return hit;
 
     let byProf = {};
+    let course = null;
+    let ok = false;
     try {
       const r = await gm({
         method: 'POST', url: 'https://anex.us/grades/getData/', timeout: 20000,
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        data: `dept=${encodeURIComponent(dept)}&number=${encodeURIComponent(number)}`,
+        data: 'dept=' + encodeURIComponent(dept) + '&number=' + encodeURIComponent(number),
       });
-      for (const c of JSON.parse(r.responseText).classes || []) {
+      if (r.status !== 200) throw new Error('HTTP ' + r.status);
+      const classes = JSON.parse(r.responseText).classes || [];
+      for (const c of classes) {
         const k = norm(c.prof).slice(0, 24);
         const b = byProf[k] || (byProf[k] = { prof: c.prof, n: 0, gpaSum: 0, A: 0, Q: 0, tot: 0, recent: 0 });
-        const graded = ['A', 'B', 'C', 'D', 'F'].reduce((s, g) => s + (+c[g] || 0), 0);
+        const graded = ['A', 'B', 'C', 'D', 'F'].reduce((t, g) => t + (+c[g] || 0), 0);
         b.n++; b.gpaSum += +c.gpa || 0; b.A += +c.A || 0; b.Q += +c.Q || 0;
         b.tot += graded; b.recent = Math.max(b.recent, +c.year || 0);
       }
       for (const b of Object.values(byProf)) {
         b.gpa = b.gpaSum / b.n;
         b.aRate = b.tot ? b.A / b.tot : null;
-        b.qRate = b.tot + b.Q ? b.Q / (b.tot + b.Q) : null;
+        b.qRate = (b.tot + b.Q) ? b.Q / (b.tot + b.Q) : null;
       }
-    } catch (e) { log('anex fail', dept, number, e); }
+      // course-wide fallback for professors with no history in this course
+      course = { prof: 'all instructors', n: 0, gpaSum: 0, A: 0, Q: 0, tot: 0, courseOnly: true };
+      for (const c of classes) {
+        const graded = ['A', 'B', 'C', 'D', 'F'].reduce((t, g) => t + (+c[g] || 0), 0);
+        course.n++; course.gpaSum += +c.gpa || 0; course.A += +c.A || 0;
+        course.Q += +c.Q || 0; course.tot += graded;
+      }
+      if (course.n) {
+        course.gpa = course.gpaSum / course.n;
+        course.aRate = course.tot ? course.A / course.tot : null;
+        course.qRate = (course.tot + course.Q) ? course.Q / (course.tot + course.Q) : null;
+      } else {
+        course = null;
+      }
+      ok = true;
+    } catch (e) {
+      console.warn('[helper] anex lookup failed for', dept, number, e);
+    }
 
-    cache.set(key, byProf);
-    return byProf;
+    // A failed request must NOT be cached for a week as "no data" -- that is how a
+    // single blocked @connect prompt turns into permanent "no grades".
+    const result = { ok, byProf, course };
+    cache.set(key, result, ok ? TTL_MS : FAIL_TTL);
+    return result;
   }
 
   // Anex prof format is "LASTNAME F". Split off the trailing initial and compare
@@ -215,7 +262,7 @@
     'font:600 11px/1.4 system-ui}' +
     '.tsh b{padding:1px 5px;border-radius:4px;color:#fff;white-space:nowrap}' +
     '.tsh .g{background:#1a7f37}.tsh .y{background:#9a6700}.tsh .r{background:#b42318}' +
-    '.tsh .n{background:#57606a}' +
+    '.tsh .n{background:#57606a}.tsh .c{background:#3b5bdb;opacity:.75}' +
     '.tsh a{text-decoration:none;color:inherit;display:inline-flex;gap:4px}' +
     '.tsh a:hover b{filter:brightness(1.25);outline:1px solid rgba(0,0,0,.35)}' +
     '.tsh-crn{display:block;margin-top:3px}' +
@@ -248,32 +295,52 @@
     const anexLink = (inner, title) =>
       '<a href="' + anexUrl + '" target="_blank" rel="noreferrer" title="' + title + '">' + inner + '</a>';
 
-    if (a) {
+    if (a && !a.failed) {
+      const who = a.courseOnly
+        ? 'course average across all instructors (this professor has no Anex history here)'
+        : a.prof;
       const tip = 'Anex grade distributions for ' + (dept || '') + ' ' + (num || '') +
-                  ' -- ' + a.prof + ', ' + a.n + ' sections, ' + a.tot + ' students';
-      let g = '<b class="' + grade(a.gpa, 3.3, 2.9) + '">GPA ' + a.gpa.toFixed(2) + '</b>';
-      if (a.aRate != null) g += '<b class="n">A ' + Math.round(a.aRate * 100) + '%</b>';
+                  ' -- ' + who + ', ' + a.n + ' sections, ' + a.tot + ' students';
+      const cls = a.courseOnly ? 'c' : grade(a.gpa, 3.3, 2.9);
+      let g = '<b class="' + cls + '">GPA ' + a.gpa.toFixed(2) +
+              (a.courseOnly ? ' avg' : '') + '</b>';
+      if (a.aRate != null) g += '<b class="' + (a.courseOnly ? 'c' : 'n') + '">A ' +
+        Math.round(a.aRate * 100) + '%</b>';
       if (a.qRate) {
-        g += '<b class="' + grade(0.1 - a.qRate, 0.05, 0) + '">Q ' +
+        g += '<b class="' + (a.courseOnly ? 'c' : grade(0.1 - a.qRate, 0.05, 0)) + '">Q ' +
              Math.round(a.qRate * 100) + '%</b>';
       }
       parts.push(anexLink(g, tip));
+    } else if (a && a.failed) {
+      parts.push(anexLink('<b class="n">grades ?</b>',
+        'Anex request failed -- check the extension allows anex.us, then use the ' +
+        'Tampermonkey/Violentmonkey menu -> Clear cached RMP/Anex data'));
     } else {
-      parts.push(anexLink('<b class="n">no grades</b>', 'Look up this course on Anex'));
+      parts.push(anexLink('<b class="n">no grades</b>',
+        'No Anex history for this professor in this exact course'));
     }
     el.innerHTML = parts.join('');
     return el;
+  }
+
+  // null = never looked up, {failed:true} = request died, {} = looked up, prof absent
+  function anexResult(anex, name) {
+    if (!anex) return null;
+    if (!anex.ok) return { failed: true };
+    // no history for this professor -> fall back to the course-wide average so the
+    // badge still says something useful and still deep-links to the course
+    return anexMatch(anex.byProf, name) || anex.course || null;
   }
 
   async function decorate(node, rawName, dept, num) {
     const name = parseName(rawName);
     if (!name) return;
     node.dataset.tsh = '1';
-    const [r, byProf] = await Promise.all([
+    const [r, anex] = await Promise.all([
       rmp(name),
       dept ? anexCourse(dept, num) : Promise.resolve(null),
     ]);
-    node.appendChild(badge(r, byProf ? anexMatch(byProf, name) : null, dept, num));
+    node.appendChild(badge(r, anexResult(anex, name), dept, num));
   }
 
   // Instructor cells: CRN-anchored first (precise), then "Last, First" pattern.
@@ -288,7 +355,7 @@
     el.dataset.tsh = '1';
     const name = parseName(info.instructors[0]);
     if (!name) return;
-    const [r, byProf] = await Promise.all([
+    const [r, anex] = await Promise.all([
       rmp(name),
       info.subject && info.number ? anexCourse(info.subject, info.number) : Promise.resolve(null),
     ]);
@@ -298,7 +365,7 @@
     who.className = 'tsh-who';
     who.textContent = info.instructors.join('; ');
     wrap.appendChild(who);
-    wrap.appendChild(badge(r, byProf ? anexMatch(byProf, name) : null, info.subject, info.number));
+    wrap.appendChild(badge(r, anexResult(anex, name), info.subject, info.number));
     el.appendChild(wrap);
   }
 

@@ -24,6 +24,9 @@ and `anex.us` (declared via `@connect`). Allow both, else no data appears.
 `GPA 3.41`  mean GPA across all Anex sections that prof taught for THIS course
 `A 45%`     share of A grades
 `Q 6%`      Q-drop rate
+`GPA 3.12 avg` (blue) course-wide average -- shown when that professor has no
+            Anex history for this course, so you still get a baseline
+`grades ?`  the Anex request failed (see Troubleshooting)
 Green = good, amber = mid, red = poor, grey = no data.
 
 **Both halves are clickable.** The rating badge opens that professor's RMP page.
@@ -55,6 +58,19 @@ link, so you can check Anex by hand.
   surnames compared **exactly** -- prefix matching would map `Shaw` to
   `SHAWCROSS J`. Same surname with a different initial is only used when
   unambiguous, so `Chakrabortty, Abhishek` never collides with `CHAKRABORTY S`.
+
+## Troubleshooting
+**Everything says `grades ?`** -- the extension blocked the request to `anex.us`.
+Allow it, then run *Clear cached RMP/Anex data* from the extension's menu on the
+scheduler page. Failed lookups are cached for only 10 minutes (successes for 7
+days) so they cannot get stuck the way they used to.
+
+**A professor shows `GPA x.xx avg` instead of their own numbers** -- they have never
+taught that exact course at TAMU, so Anex has nothing for them. Verified: of 43
+instructors across the Fall 2026 cart, 35 match exactly; the 8 misses (Cline,
+Zhou, Bhadra, Manna, Akinbode, Brown, Seger, Bhadra) genuinely have no record for
+those course numbers. Anex only supports dept+number lookups -- there is no
+per-professor or department-wide query to fall back on.
 
 ## Notes
 - "no grades" is normal for professors with no TAMU grade history for that exact
