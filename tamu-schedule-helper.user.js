@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Aggie Schedule Builder Helper (RMP + Anex grades)
 // @namespace    https://github.com/Bean0-0/tamu-schedule-helper
-// @version      0.11.0
+// @version      0.12.0
 // @description  Injects RateMyProfessors ratings and Anex grade distributions into TAMU Schedule Builder
 // @author       Bean0-0
 // @match        https://tamu.collegescheduler.com/*
@@ -55,7 +55,7 @@
     },
   };
 
-  const VERSION = '0.11.0';
+  const VERSION = '0.12.0';
 
   if (typeof GM_registerMenuCommand === 'function') {
     GM_registerMenuCommand('Clear cached RMP/Anex data', () => {
@@ -395,28 +395,48 @@
   const grade = (v, good, bad) => v == null ? 'n' : (v >= good ? 'g' : v >= bad ? 'y' : 'r');
   const f1 = (v) => (typeof v === 'number' ? v.toFixed(1) : '?');
 
+  const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+                             .replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
   function badge(r, a, dept, num) {
     const el = document.createElement('span');
     el.className = 'tsh';
     const parts = [];
+    // every chip explains itself on hover: what the number is, its scale, and the
+    // sample size behind it, so a lone "D4.1" is not a mystery
+    const chip = (cls, text, tip) =>
+      '<b class="' + cls + '" title="' + esc(tip) + '">' + text + '</b>';
+
     if (r) {
       const link = 'https://www.ratemyprofessors.com/professor/' + r.legacyId;
-      parts.push('<a href="' + link + '" target="_blank" rel="noreferrer"><b class="' +
-        grade(r.avgRating, 4, 3) + '">*' + f1(r.avgRating) + ' (' + r.numRatings + ')</b></a>');
-      parts.push('<b class="' + grade(5 - r.avgDifficulty, 2.5, 1.5) + '">D' + f1(r.avgDifficulty) + '</b>');
+      const who = r.matchedName || r.firstName + ' ' + r.lastName;
+      const dept0 = r.department ? ', ' + r.department : '';
+      parts.push('<a href="' + link + '" target="_blank" rel="noreferrer">' +
+        chip(grade(r.avgRating, 4, 3), '*' + f1(r.avgRating) + ' (' + r.numRatings + ')',
+             'RateMyProfessors overall quality ' + f1(r.avgRating) + '/5 from ' +
+             r.numRatings + ' rating' + (r.numRatings === 1 ? '' : 's') +
+             ' -- ' + who + dept0 + '. Click to open the profile.' +
+             (r.numRatings < 5 ? ' Small sample, treat with caution.' : '')) + '</a>');
+      parts.push(chip(grade(5 - r.avgDifficulty, 2.5, 1.5), 'D' + f1(r.avgDifficulty),
+        'Difficulty ' + f1(r.avgDifficulty) + '/5 as rated by students (higher = harder). ' +
+        'Green is easy, red is hard -- the scale is inverted versus quality.'));
       if (r.wouldTakeAgainPercent > 0) {
-        parts.push('<b class="' + grade(r.wouldTakeAgainPercent, 70, 50) + '">' +
-          Math.round(r.wouldTakeAgainPercent) + '%</b>');
+        parts.push(chip(grade(r.wouldTakeAgainPercent, 70, 50),
+          Math.round(r.wouldTakeAgainPercent) + '%',
+          Math.round(r.wouldTakeAgainPercent) + '% of raters said they would take ' +
+          'this professor again. Green >=70%, red <50%.'));
       }
     } else {
-      parts.push('<b class="n">no RMP</b>');
+      parts.push(chip('n', 'no RMP',
+        'No RateMyProfessors match for this name at Texas A&M College Station. ' +
+        'Usually a new instructor, or the name is spelled differently there.'));
     }
     // Anex reads dept/number straight off the query string, so deep-link the course.
     const anexUrl = dept && num
       ? 'https://anex.us/grades/?dept=' + encodeURIComponent(dept) + '&number=' + encodeURIComponent(num)
       : 'https://anex.us/grades/';
     const anexLink = (inner, title) =>
-      '<a href="' + anexUrl + '" target="_blank" rel="noreferrer" title="' + title + '">' + inner + '</a>';
+      '<a href="' + anexUrl + '" target="_blank" rel="noreferrer" title="' + esc(title) + '">' + inner + '</a>';
 
     if (a && !a.failed) {
       const who = a.courseOnly
@@ -425,13 +445,24 @@
       const tip = 'Anex grade distributions for ' + (dept || '') + ' ' + (num || '') +
                   ' -- ' + who + ', ' + a.n + ' sections, ' + a.tot + ' students';
       const cls = a.courseOnly ? 'c' : grade(a.gpa, 3.3, 2.9);
-      let g = '<b class="' + cls + '">GPA ' + a.gpa.toFixed(2) +
-              (a.courseOnly ? ' avg' : '') + '</b>';
-      if (a.aRate != null) g += '<b class="' + (a.courseOnly ? 'c' : 'n') + '">A ' +
-        Math.round(a.aRate * 100) + '%</b>';
+      const src = a.courseOnly
+        ? 'all instructors of ' + (dept || '') + ' ' + (num || '')
+        : a.prof;
+      const size = a.n + ' section' + (a.n === 1 ? '' : 's') + ', ' + a.tot + ' students';
+      let g = chip(cls, 'GPA ' + a.gpa.toFixed(2) + (a.courseOnly ? ' avg' : ''),
+        'Mean GPA ' + a.gpa.toFixed(2) + ' across ' + size + ' taught by ' + src +
+        '. Green >=3.30, red <2.90.' +
+        (a.courseOnly ? ' This professor has no Anex history for this course, so the ' +
+                        'course-wide average is shown instead.' : ''));
+      if (a.aRate != null) {
+        g += chip(a.courseOnly ? 'c' : 'n', 'A ' + Math.round(a.aRate * 100) + '%',
+          Math.round(a.aRate * 100) + '% of letter grades were A (' + size + ', ' + src + ').');
+      }
       if (a.qRate) {
-        g += '<b class="' + (a.courseOnly ? 'c' : grade(0.1 - a.qRate, 0.05, 0)) + '">Q ' +
-             Math.round(a.qRate * 100) + '%</b>';
+        g += chip(a.courseOnly ? 'c' : grade(0.1 - a.qRate, 0.05, 0),
+          'Q ' + Math.round(a.qRate * 100) + '%',
+          Math.round(a.qRate * 100) + '% of students Q-dropped (' + size + ', ' + src +
+          '). A high Q rate means many people bailed. Green <5%, red >10%.');
       }
       parts.push(anexLink(g, tip));
     } else if (a && a.failed) {

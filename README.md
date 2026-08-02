@@ -106,13 +106,15 @@ per-professor or department-wide query to fall back on.
 - Bump `@version` after edits or Tampermonkey may serve a stale copy.
 
 ## Testing
-The harness lives in the sibling repo `tamu-scheduler` (it reuses that project's
-saved SSO session):
+Both harnesses live in `tools/` -- see [tools/README.md](tools/README.md).
 
-    cd ../tamu-scheduler
-    python -m tools.test_userscript
+    pip install -r requirements-dev.txt
+    playwright install chromium
+    python -m tools.login              # log in by hand once
+    python -m tools.test_userscript    # fast, page context
+    python -m tools.test_extension     # real Violentmonkey
 
-It loads this exact file into headless Chromium with
+The fast one loads this exact file into headless Chromium with
 GM_* shims (`GM_xmlhttpRequest` proxied through Python so cross-origin works the way
 an extension does), drives the real site, and prints every badge with its links.
 
@@ -120,11 +122,17 @@ Expected output on the Fall 2026 cart: 5 badges on the options page (one per
 enrolled section) and ~45 on the ENGR 217 section list -- that course has 88
 sections but 42 of them are still "Not Assigned", so 46 have a real professor.
 
+Every chip has a hover tooltip explaining the number, its scale and the sample
+size behind it, so a lone `D4.1` or `Q 6%` is not a mystery.
+
 Bugs it has already caught:
 - `@run-at document-start` -> `document.head` is null -> `appendChild` crash. CSS is
   now injected from `boot()`.
 - `instructor` is an array of objects, not a string.
 - The script re-scanning its own injected name span (badge count tripled).
+- The `@grant` sandbox: `window` is not the page's window, so hooking
+  `window.fetch` wrapped a copy the SPA never calls -- every badge read
+  "no grades". Only the real-extension harness could see this.
 - Double badges where a view shows BOTH a CRN column and an "Instructor:" line.
   They sit in different `<tr>`s, so the check is document-scoped: if the site
   already renders the name, that cell owns the badge and the CRN skips it.
