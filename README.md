@@ -70,6 +70,35 @@ link, so you can check Anex by hand.
   `SHAWCROSS J`. Same surname with a different initial is only used when
   unambiguous, so `Chakrabortty, Abhishek` never collides with `CHAKRABORTY S`.
 
+## Schedule generator (v0.13.0)
+
+Violentmonkey/Tampermonkey menu -> **Generate schedules (incl. locked/full)**.
+
+Schedule Builder hides sections behind two flags in its `regblocks` payload:
+
+    ["25381"] enabled=1 []                      <- your registered section
+    ["25379"] enabled=0 ["Course is locked"]    <- 11 seats open, still hidden
+
+`"The course is full."` and `"Course is locked"` (the latter meaning *you are already
+registered in this course, so your section is pinned*) are **registration** limits, not
+scheduling ones. The site gives you no way to plan around them, so the generator reads
+the same payload and ignores both flags.
+
+The panel builds every conflict-free combination of your cart courses and ranks them by:
+
+1. fewest sections that still need a seat to open
+2. fewest days on campus
+3. least idle time between classes
+4. earliest finish
+
+Each result lists CRNs, seat state, meeting times, the disabled reason (if any), and the
+usual RMP/Anex badges. A `watch for seats:` line names exactly the CRNs to monitor.
+
+Filters: only-open, avoid days, earliest start, latest end, and sort by best fit or
+highest average GPA. The search is capped at 40 000 complete schedules and yields to the
+event loop every 4 000, so the tab stays responsive; narrow the filters for an
+exhaustive run.
+
 ## Troubleshooting
 **Nothing appears at all** -- "Allow User Scripts" is off (see install step 0).
 Symptom: the script is listed and enabled in Violentmonkey, but the page console

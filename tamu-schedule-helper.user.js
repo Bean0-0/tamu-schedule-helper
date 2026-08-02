@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Aggie Schedule Builder Helper (RMP + Anex grades)
 // @namespace    https://github.com/Bean0-0/tamu-schedule-helper
-// @version      0.12.0
-// @description  Injects RateMyProfessors ratings and Anex grade distributions into TAMU Schedule Builder
+// @version      0.13.0
+// @description  RMP + Anex grades in TAMU Schedule Builder, plus a schedule generator that ignores locked/full sections
 // @author       Bean0-0
 // @match        https://tamu.collegescheduler.com/*
 // @connect      ratemyprofessors.com
@@ -55,7 +55,7 @@
     },
   };
 
-  const VERSION = '0.12.0';
+  const VERSION = '0.13.0';
 
   if (typeof GM_registerMenuCommand === 'function') {
     GM_registerMenuCommand('Clear cached RMP/Anex data', () => {
@@ -600,6 +600,377 @@
     return null;
   }
 
+  // ---------------------------------------------------------------- generator
+  // Schedule Builder refuses to plan with sections it marks disabled:
+  // "The course is full." and "Course is locked" (= you are already registered in
+  // that course, so it pins your section). Neither is a *scheduling* constraint --
+  // they only block registering right now. We read the same regblocks payload and
+  // ignore both flags, so you can see what you would switch into if a seat opened.
+  const gen = { blocks: null, running: false };
+
+  const DAYSET = 'MTWRF';
+
+  // the feed writes Thursday as "Th" (and Sunday as "Su"); collapse to one letter
+  const expandDays = (d) => new Set(
+    [...String(d || '').replace(/Th/g, 'R').replace(/Su/g, 'U')].filter(c => DAYSET.includes(c)));
+
+  const hhmm = (t) => String(t).padStart(4, '0').replace(/(\d\d)(\d\d)/, '$1:$2');
+
+  function meetingsClash(a, b) {
+    const da = expandDays(a.days), db = expandDays(b.days);
+    let shared = false;
+    for (const d of da) if (db.has(d)) { shared = true; break; }
+    if (!shared) return false;
+    return a.startTime < b.endTime && b.startTime < a.endTime;
+  }
+
+  const blockClash = (x, y) => x.meetings.some(a => y.meetings.some(b => meetingsClash(a, b)));
+
+  // openSeats === 0 means full. -1/null means the feed does not track seats for that
+  // section -- unknown, NOT empty, so it must not count as "needs a seat".
+  const needsSeat = (b) => b.openSeats === 0;
+  const seatText = (b) => (b.openSeats == null || b.openSeats < 0)
+    ? 'n/a' : (b.openSeats === 0 ? 'FULL' : b.openSeats + ' open');
+
+  const blockDays = (b) => {
+    const s = new Set();
+    for (const m of b.meetings) for (const d of expandDays(m.days)) s.add(d);
+    return s;
+  };
+
+  const lastEnd = (b) => b.meetings.reduce((t, m) => Math.max(t, m.endTime), 0);
+
+  async function apiJSON(url) {
+    const r = await fetch(url, { credentials: 'same-origin', headers: { Referer: location.href } });
+    if (!r.ok) throw new Error(url + ' -> HTTP ' + r.status);
+    const t = await r.text();
+    if (!/^\s*[[{]/.test(t)) throw new Error('unknown route (got the SPA shell): ' + url);
+    return JSON.parse(t);
+  }
+
+  function termFromPath() {
+    const m = /\/terms\/([^/]+)/.exec(location.pathname);
+    return m ? m[1] : null;
+  }
+
+  // Cart + registered courses live in term-data; that is the set you plan around.
+  async function cartCourses(term) {
+    const d = await apiJSON('/api/term-data/' + term);
+    const out = new Map();
+    const add = (o) => {
+      if (!o) return;
+      const subject = o.subjectId || o.subject || o.subjectShort;
+      const number = o.number || o.course || o.courseNumber;
+      if (subject && number) out.set(subject + ' ' + number, { subject, number });
+    };
+    for (const key of ['courses', 'currentSections', 'cartSections']) {
+      if (Array.isArray(d[key])) d[key].forEach(add);
+    }
+    return [...out.values()];
+  }
+
+  async function loadBlocks(onProgress) {
+    const term = termFromPath();
+    if (!term) throw new Error('open a term first -- this URL has no /terms/<term>/');
+    const courses = await cartCourses(term);
+    if (!courses.length) throw new Error('no courses in your cart for this term');
+
+    const byCourse = new Map();
+    for (let i = 0; i < courses.length; i++) {
+      const c = courses[i];
+      onProgress('loading ' + c.subject + ' ' + c.number + '  (' + (i + 1) + '/' + courses.length + ')');
+      const url = '/api/terms/' + term + '/subjects/' + encodeURIComponent(c.subject) +
+                  '/courses/' + encodeURIComponent(c.number) + '/regblocks';
+      let d;
+      try { d = await apiJSON(url); } catch (e) { log('regblocks failed', c, e); continue; }
+
+      const secById = new Map();
+      for (const s of d.sections || []) secById.set(String(s.id || s.registrationNumber), s);
+      try { absorb(url, JSON.stringify(d)); } catch (e) { /* badge cache is a bonus */ }
+
+      const list = [];
+      for (const rb of d.registrationBlocks || []) {
+        const secs = (rb.sectionIds || []).map(id => secById.get(String(id))).filter(Boolean);
+        if (!secs.length) continue;
+        const meetings = [];
+        for (const s of secs) for (const m of s.meetings || []) {
+          if (m.startTime || m.endTime) {
+            meetings.push({ days: m.days, startTime: m.startTime, endTime: m.endTime, location: m.location });
+          }
+        }
+        const seats = secs.map(s => s.openSeats).filter(v => typeof v === 'number');
+        list.push({
+          course: c.subject + ' ' + c.number,
+          subject: c.subject,
+          number: c.number,
+          crns: secs.map(s => String(s.registrationNumber || s.id)),
+          label: secs.map(s => s.sectionNumber).join('/'),
+          instructors: instructorNames(secs[0].instructor || secs[0].instructors),
+          openSeats: seats.length ? Math.min(...seats) : null,
+          reason: (rb.disabledReasons || []).join('; '),
+          meetings,
+        });
+      }
+      if (list.length) byCourse.set(c.subject + ' ' + c.number, list);
+    }
+    gen.blocks = byCourse;
+    return byCourse;
+  }
+
+  // lower is better: seats you must wait for, then sprawl, then dead time
+  function scoreCombo(combo) {
+    let need = 0;
+    const days = new Set();
+    for (const b of combo) {
+      if (needsSeat(b)) need++;
+      for (const d of blockDays(b)) days.add(d);
+    }
+    let idle = 0, latest = 0;
+    for (const d of days) {
+      const spans = [];
+      for (const b of combo) for (const m of b.meetings) {
+        if (expandDays(m.days).has(d)) spans.push([m.startTime, m.endTime]);
+      }
+      spans.sort((x, y) => x[0] - y[0]);
+      for (let i = 1; i < spans.length; i++) idle += Math.max(0, spans[i][0] - spans[i - 1][1]);
+    }
+    for (const b of combo) latest = Math.max(latest, lastEnd(b));
+    return [need, days.size, idle, latest];
+  }
+
+  const cmpScore = (a, b) => {
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] - b[i];
+    return 0;
+  };
+
+  function passesFilters(b, f) {
+    if (f.onlyOpen && needsSeat(b)) return false;
+    if (f.noDays) {
+      const bad = new Set([...f.noDays.toUpperCase()]);
+      for (const d of blockDays(b)) if (bad.has(d)) return false;
+    }
+    for (const m of b.meetings) {
+      if (f.after && m.startTime < f.after) return false;
+      if (f.before && m.endTime > f.before) return false;
+    }
+    return true;
+  }
+
+  // Backtracking, best-first: candidates are visited seats-first / compact-first so
+  // the slice we explore stays useful even when the cap cuts the search short.
+  // Yields to the event loop periodically so the SPA tab never freezes.
+  async function generate(byCourse, filters, onProgress) {
+    const courses = [];
+    for (const [name, list] of byCourse) {
+      const kept = list.filter(b => passesFilters(b, filters));
+      if (!kept.length) throw new Error(name + ': no section survives your filters');
+      kept.sort((x, y) => (needsSeat(x) - needsSeat(y)) ||
+                          (blockDays(x).size - blockDays(y).size) ||
+                          (lastEnd(x) - lastEnd(y)));
+      courses.push({ name, list: kept });
+    }
+    courses.sort((a, b) => a.list.length - b.list.length);
+
+    const KEEP = 40, LIMIT = filters.limit || 40000;
+    let complete = 0, capped = false;
+    const best = [];   // stays tiny, so a sorted splice beats maintaining a heap
+
+    const consider = (combo) => {
+      const s = scoreCombo(combo);
+      if (best.length === KEEP && cmpScore(s, best[best.length - 1].score) >= 0) return;
+      let i = best.findIndex(e => cmpScore(s, e.score) < 0);
+      if (i < 0) i = best.length;
+      best.splice(i, 0, { score: s, combo: combo.slice() });
+      if (best.length > KEEP) best.pop();
+    };
+
+    async function walk(i, chosen) {
+      if (complete >= LIMIT) { capped = true; return; }
+      if (i === courses.length) {
+        complete++;
+        consider(chosen);
+        if (complete % 4000 === 0) {
+          onProgress(complete.toLocaleString() + ' schedules checked');
+          await new Promise(r => setTimeout(r, 0));
+        }
+        return;
+      }
+      for (const blk of courses[i].list) {
+        if (complete >= LIMIT) { capped = true; return; }
+        if (filters.pin[blk.course] && !blk.crns.includes(filters.pin[blk.course])) continue;
+        let bad = false;
+        for (const c of chosen) if (blockClash(blk, c)) { bad = true; break; }
+        if (bad) continue;
+        chosen.push(blk);
+        await walk(i + 1, chosen);
+        chosen.pop();
+      }
+    }
+
+    await walk(0, []);
+    return { results: best, complete, capped };
+  }
+
+  // Metrics are cross-origin (RMP + Anex), so only fetch them for the handful of
+  // sections actually shown. Everything is cached by the same TTL as the badges.
+  async function annotate(rows) {
+    const jobs = new Map();
+    for (const row of rows) for (const b of row.combo) {
+      const name = parseName(b.instructors[0] || '');
+      if (!name) continue;
+      const key = name + '|' + b.subject + '|' + b.number;
+      if (!jobs.has(key)) jobs.set(key, { name, subject: b.subject, number: b.number });
+    }
+    const out = new Map();
+    await Promise.all([...jobs].map(async ([key, j]) => {
+      const [r, anex] = await Promise.all([rmp(j.name), anexCourse(j.subject, j.number)]);
+      out.set(key, { r, a: anexResult(anex, j.name) });
+    }));
+    for (const row of rows) {
+      let gpa = 0, n = 0;
+      for (const b of row.combo) {
+        const name = parseName(b.instructors[0] || '');
+        const hit = name && out.get(name + '|' + b.subject + '|' + b.number);
+        b.metrics = hit || null;
+        if (hit && hit.a && !hit.a.failed && hit.a.gpa) { gpa += hit.a.gpa; n++; }
+      }
+      row.avgGpa = n ? gpa / n : null;   // null = nothing known, sorts last
+    }
+  }
+
+  const PANEL_CSS = (
+    '#tshp{position:fixed;top:0;right:0;width:560px;max-width:96vw;height:100vh;z-index:2147483000;' +
+    'background:#fff;border-left:2px solid #500000;box-shadow:-4px 0 18px rgba(0,0,0,.25);' +
+    'display:flex;flex-direction:column;font:13px/1.45 system-ui;color:#111}' +
+    '#tshp header{background:#500000;color:#fff;padding:8px 12px;display:flex;align-items:center;gap:8px}' +
+    '#tshp header b{flex:1;font-size:14px}' +
+    '#tshp header button{background:#fff2;color:#fff;border:1px solid #fff6;border-radius:4px;' +
+    'cursor:pointer;padding:3px 9px;font:inherit}' +
+    '#tshp .ctl{padding:8px 12px;border-bottom:1px solid #ddd;display:flex;flex-wrap:wrap;gap:8px;align-items:center}' +
+    '#tshp .ctl label{display:flex;align-items:center;gap:4px;font-size:12px}' +
+    '#tshp .ctl input[type=text],#tshp .ctl input[type=number]{width:62px;padding:2px 4px;font:inherit;' +
+    'border:1px solid #bbb;border-radius:3px}' +
+    '#tshp .go{background:#500000;color:#fff;border:0;border-radius:4px;padding:5px 14px;cursor:pointer;font:inherit}' +
+    '#tshp .body{flex:1;overflow:auto;padding:6px 12px 40px}' +
+    '#tshp .sch{border:1px solid #ddd;border-radius:6px;margin:10px 0;padding:8px 10px}' +
+    '#tshp .sch h4{margin:0 0 6px;font-size:13px;display:flex;gap:8px;align-items:baseline}' +
+    '#tshp .sch h4 span{font-weight:400;color:#555;font-size:12px}' +
+    '#tshp table{border-collapse:collapse;width:100%}' +
+    '#tshp td{padding:2px 5px 2px 0;vertical-align:top;font-size:12px;border-top:1px solid #f0f0f0}' +
+    '#tshp .full{color:#b42318;font-weight:600}#tshp .open{color:#1a7f37;font-weight:600}' +
+    '#tshp .na{color:#57606a}' +
+    '#tshp .why{color:#9a6700;font-size:11px}' +
+    '#tshp .watch{margin-top:6px;font-size:12px;background:#fff6e5;border:1px solid #f0d9a8;' +
+    'border-radius:4px;padding:4px 6px}' +
+    '#tshp .msg{padding:10px 0;color:#444}#tshp .err{color:#b42318;white-space:pre-wrap}'
+  );
+
+  function panel() {
+    let el = document.getElementById('tshp');
+    if (el) return el;
+    el = document.createElement('div');
+    el.id = 'tshp';
+    el.innerHTML =
+      '<header><b>Schedule generator</b>' +
+      '<span style="font:400 11px system-ui;opacity:.8">locked + full included</span>' +
+      '<button data-x>close</button></header>' +
+      '<div class="ctl">' +
+        '<label><input type="checkbox" data-open> only open</label>' +
+        '<label>avoid <input type="text" data-nodays placeholder="F" size="4"></label>' +
+        '<label>after <input type="number" data-after placeholder="0800"></label>' +
+        '<label>before <input type="number" data-before placeholder="1800"></label>' +
+        '<label>sort <select data-sort><option value="fit">best fit</option>' +
+        '<option value="gpa">highest GPA</option></select></label>' +
+        '<button class="go" data-go>Generate</button>' +
+      '</div><div class="body"><div class="msg">Press Generate.</div></div>';
+    document.body.appendChild(el);
+    el.querySelector('[data-x]').onclick = () => el.remove();
+    el.querySelector('[data-go]').onclick = () => run(el);
+    return el;
+  }
+
+  function renderRow(row, rank, body) {
+    const [need, days, idle, latest] = row.score;
+    const box = document.createElement('div');
+    box.className = 'sch';
+    const gpaTxt = row.avgGpa ? ' | avg GPA ' + row.avgGpa.toFixed(2) : '';
+    box.innerHTML = '<h4>#' + rank +
+      '<span>' + (need ? need + ' section' + (need === 1 ? '' : 's') + ' need a seat' : 'registerable now') +
+      ' | ' + days + ' days | ' + Math.floor(idle / 100) + 'h' + String(idle % 100).padStart(2, '0') +
+      ' idle | ends ' + hhmm(latest) + gpaTxt + '</span></h4>';
+
+    const tbl = document.createElement('table');
+    for (const b of [...row.combo].sort((x, y) => x.course.localeCompare(y.course))) {
+      const tr = document.createElement('tr');
+      const cls = needsSeat(b) ? 'full' : (b.openSeats > 0 ? 'open' : 'na');
+      const when = b.meetings.map(m => m.days + ' ' + hhmm(m.startTime) + '-' + hhmm(m.endTime)).join('; ')
+                   || 'no meeting';
+      tr.innerHTML =
+        '<td><b>' + esc(b.course) + '</b></td>' +
+        '<td>' + esc(b.label) + '</td>' +
+        '<td>' + esc(b.crns.join(',')) + '</td>' +
+        '<td class="' + cls + '">' + seatText(b) + '</td>' +
+        '<td>' + esc(when) + (b.reason ? '<div class="why">' + esc(b.reason) + '</div>' : '') + '</td>';
+      const who = document.createElement('td');
+      who.textContent = b.instructors.join('; ') || 'Not Assigned';
+      if (b.metrics) who.appendChild(badge(b.metrics.r, b.metrics.a, b.subject, b.number));
+      tr.appendChild(who);
+      tbl.appendChild(tr);
+    }
+    box.appendChild(tbl);
+
+    const watch = row.combo.filter(needsSeat)
+      .map(b => b.course + ' ' + b.label + ' (' + b.crns.join(',') + ')');
+    if (watch.length) {
+      const w = document.createElement('div');
+      w.className = 'watch';
+      w.textContent = 'watch for seats: ' + watch.join(', ');
+      box.appendChild(w);
+    }
+    body.appendChild(box);
+  }
+
+  async function run(el) {
+    if (gen.running) return;
+    gen.running = true;
+    const body = el.querySelector('.body');
+    const say = (t, cls) => { body.innerHTML = '<div class="msg ' + (cls || '') + '">' + esc(t) + '</div>'; };
+    const num = (sel) => parseInt(el.querySelector(sel).value, 10) || 0;
+    const filters = {
+      onlyOpen: el.querySelector('[data-open]').checked,
+      noDays: el.querySelector('[data-nodays]').value.trim(),
+      after: num('[data-after]'),
+      before: num('[data-before]'),
+      pin: {},
+      limit: 40000,
+    };
+    try {
+      say('loading sections...');
+      const byCourse = gen.blocks || await loadBlocks(t => say(t));
+      say('generating...');
+      const { results, complete, capped } = await generate(byCourse, filters, t => say(t));
+      if (!results.length) { say('No conflict-free schedule exists with those filters.', 'err'); return; }
+      say('scoring professors...');
+      const top = results.slice(0, 10);
+      try { await annotate(top); } catch (e) { log('annotate failed', e); }
+      if (el.querySelector('[data-sort]').value === 'gpa') {
+        top.sort((a, b) => (b.avgGpa || 0) - (a.avgGpa || 0));
+      }
+      body.innerHTML = '';
+      const head = document.createElement('div');
+      head.className = 'msg';
+      head.textContent = complete.toLocaleString() + ' conflict-free schedules' +
+        (capped ? ' (search capped -- narrow the filters for an exhaustive run)' : '') +
+        ', showing ' + top.length;
+      body.appendChild(head);
+      top.forEach((row, i) => renderRow(row, i + 1, body));
+    } catch (e) {
+      say('Failed: ' + (e && e.message ? e.message : e), 'err');
+    } finally {
+      gen.running = false;
+    }
+  }
+
   let pending;
   const observer = new MutationObserver(() => {
     clearTimeout(pending);
@@ -609,6 +980,10 @@
   function boot() {
     pull();
     addStyle(CSS);
+    addStyle(PANEL_CSS);
+    if (typeof GM_registerMenuCommand === 'function') {
+      GM_registerMenuCommand('Generate schedules (incl. locked/full)', () => panel());
+    }
     observer.observe(document.body, { childList: true, subtree: true });
     scan();
     log('helper active');
