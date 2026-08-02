@@ -14,6 +14,10 @@ Works in **Violentmonkey** and Tampermonkey (both implement `GM_xmlhttpRequest`,
    without it Violentmonkey installs scripts but injects nothing. Chrome warns
    that userscripts are unreviewed code -- that is inherent to any userscript
    manager; only enable it if you accept running scripts you have read.
+
+   This toggle is **per browser and per profile**, and it defaults to OFF. Enabling
+   it in Brave does nothing for Chrome, and vice versa. Chromium has also been known
+   to reset it across major updates, so recheck it if badges silently disappear.
 1. Violentmonkey (or Tampermonkey) extension in your browser.
 2. Dashboard -> **+** / "New script" -> paste the file -> save.
 3. On first badge render the extension asks to allow `ratemyprofessors.com` and
@@ -67,8 +71,10 @@ link, so you can check Anex by hand.
   unambiguous, so `Chakrabortty, Abhishek` never collides with `CHAKRABORTY S`.
 
 ## Troubleshooting
-**Nothing appears at all** -- "Allow User Scripts" is off (see install step 0), or
-the console does not print `[helper] vX.Y.Z active`.
+**Nothing appears at all** -- "Allow User Scripts" is off (see install step 0).
+Symptom: the script is listed and enabled in Violentmonkey, but the page console
+never prints `[helper] vX.Y.Z active`. Remember the toggle is per browser: Chrome
+and Brave each need it turned on separately.
 
 **Old behaviour persists after updating** -- check for duplicate installs. Installing
 the same script from different URLs leaves several copies enabled at once and an
