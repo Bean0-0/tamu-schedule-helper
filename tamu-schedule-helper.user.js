@@ -1,0 +1,364 @@
+// ==UserScript==
+// @name         Aggie Schedule Builder Helper (RMP + Anex grades)
+// @namespace    https://github.com/benjaminn/tamu-scheduler
+// @version      0.6.3
+// @description  Injects RateMyProfessors ratings and Anex grade distributions into TAMU Schedule Builder
+// @author       benjaminn
+// @match        https://tamu.collegescheduler.com/*
+// @connect      ratemyprofessors.com
+// @connect      www.ratemyprofessors.com
+// @connect      anex.us
+// @grant        GM_xmlhttpRequest
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @run-at       document-start
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const SCHOOL_ID = 'U2Nob29sLTEwMDM=';           // Texas A&M College Station (legacy 1003)
+  const RMP_AUTH  = 'Basic dGVzdDp0ZXN0';          // public anonymous token RMP ships in its bundle
+  const TTL_MS    = 7 * 24 * 3600 * 1000;
+  const DEBUG     = false;
+
+  const log = (...a) => DEBUG && console.log('[helper]', ...a);
+
+  // ---------------------------------------------------------------- cache
+  const cache = {
+    get(k) {
+      try {
+        const v = JSON.parse(GM_getValue(k, 'null'));
+        if (v && Date.now() - v.t < TTL_MS) return v.d;
+      } catch (e) { /* corrupt entry */ }
+      return null;
+    },
+    set(k, d) { GM_setValue(k, JSON.stringify({ t: Date.now(), d })); },
+  };
+
+  const gm = (opts) => new Promise((res, rej) =>
+    GM_xmlhttpRequest({ ...opts, onload: res, onerror: rej, ontimeout: rej }));
+
+  // ---------------------------------------------------------------- names
+  // Scheduler: "Chakrabortty, Abhishek"   Anex: "CHAKRABORTTY A"   RMP: {first,last}
+  function parseName(s) {
+    if (!s) return null;
+    s = s.replace(/\s+/g, ' ').trim();
+    if (s === 'Not Assigned' || s === 'TBA' || !s) return null;
+    let last, first;
+    if (s.includes(',')) { [last, first] = s.split(',').map(x => x.trim()); }
+    else { const p = s.split(' '); last = p.pop(); first = p.join(' '); }
+    return { last, first, initial: (first || ' ')[0].toUpperCase(), raw: s };
+  }
+
+  const norm = (s) => (s || '').toUpperCase().replace(/[^A-Z]/g, '');
+
+  // ---------------------------------------------------------------- RMP
+  function pick(json, name) {
+    const edges = json && json.data && json.data.newSearch
+      ? json.data.newSearch.teachers.edges || [] : [];
+    const cands = edges.map(e => e.node).filter(n => norm(n.lastName) === norm(name.last));
+    // prefer exact first-initial match, else the most-rated same-surname prof
+    return cands.find(n => (n.firstName || ' ')[0].toUpperCase() === name.initial)
+        || cands.sort((a, b) => b.numRatings - a.numRatings)[0] || null;
+  }
+
+  async function rmp(name) {
+    const key = `rmp:${norm(name.last)}:${name.initial}`;
+    const hit = cache.get(key);
+    if (hit !== null) return hit;
+
+    const query = `query Search($text:String!,$schoolID:ID!){newSearch{teachers(query:{text:$text,schoolID:$schoolID}){edges{node{
+      legacyId firstName lastName department avgRating avgDifficulty numRatings wouldTakeAgainPercent}}}}}`;
+
+    let out = null;
+    try {
+      const r = await gm({
+        method: 'POST', url: 'https://www.ratemyprofessors.com/graphql', timeout: 15000,
+        headers: { 'Content-Type': 'application/json', 'Authorization': RMP_AUTH },
+        data: JSON.stringify({ query, variables: { text: `${name.first || ''} ${name.last}`.trim(), schoolID: SCHOOL_ID } }),
+      });
+      out = pick(JSON.parse(r.responseText), name);
+      if (!out) {
+        // multi-word surnames ("Lara Ruiz, Jorge") miss on the full string; retry surname only
+        const r2 = await gm({
+          method: 'POST', url: 'https://www.ratemyprofessors.com/graphql', timeout: 15000,
+          headers: { 'Content-Type': 'application/json', 'Authorization': RMP_AUTH },
+          data: JSON.stringify({ query, variables: { text: name.last, schoolID: SCHOOL_ID } }),
+        });
+        out = pick(JSON.parse(r2.responseText), name);
+      }
+    } catch (e) { log('rmp fail', name.raw, e); }
+
+    cache.set(key, out);
+    return out;
+  }
+
+  // ---------------------------------------------------------------- Anex
+  async function anexCourse(dept, number) {
+    const key = `anex:${dept}:${number}`;
+    const hit = cache.get(key);
+    if (hit !== null) return hit;
+
+    let byProf = {};
+    try {
+      const r = await gm({
+        method: 'POST', url: 'https://anex.us/grades/getData/', timeout: 20000,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        data: `dept=${encodeURIComponent(dept)}&number=${encodeURIComponent(number)}`,
+      });
+      for (const c of JSON.parse(r.responseText).classes || []) {
+        const k = norm(c.prof).slice(0, 24);
+        const b = byProf[k] || (byProf[k] = { prof: c.prof, n: 0, gpaSum: 0, A: 0, Q: 0, tot: 0, recent: 0 });
+        const graded = ['A', 'B', 'C', 'D', 'F'].reduce((s, g) => s + (+c[g] || 0), 0);
+        b.n++; b.gpaSum += +c.gpa || 0; b.A += +c.A || 0; b.Q += +c.Q || 0;
+        b.tot += graded; b.recent = Math.max(b.recent, +c.year || 0);
+      }
+      for (const b of Object.values(byProf)) {
+        b.gpa = b.gpaSum / b.n;
+        b.aRate = b.tot ? b.A / b.tot : null;
+        b.qRate = b.tot + b.Q ? b.Q / (b.tot + b.Q) : null;
+      }
+    } catch (e) { log('anex fail', dept, number, e); }
+
+    cache.set(key, byProf);
+    return byProf;
+  }
+
+  // Anex prof format is "LASTNAME F". Split off the trailing initial and compare
+  // last names EXACTLY -- prefix matching wrongly maps "Shaw" -> "SHAWCROSS J".
+  function splitAnexProf(raw) {
+    const toks = (raw || '').trim().split(/\s+/);
+    let initial = '';
+    if (toks.length > 1 && toks[toks.length - 1].length <= 2) initial = toks.pop()[0];
+    return { last: toks.join(' '), initial: initial.toUpperCase() };
+  }
+
+  function anexMatch(byProf, name) {
+    const want = norm(name.last);
+    let sameLast = [];
+    for (const b of Object.values(byProf)) {
+      const sp = splitAnexProf(b.prof);
+      if (norm(sp.last) !== want) continue;
+      if (sp.initial === name.initial) return b;      // exact person
+      sameLast.push(b);
+    }
+    // same surname, different/absent initial: only trust it if unambiguous
+    return sameLast.length === 1 ? sameLast[0] : null;
+  }
+
+  // ---------------------------------------------------------------- API sniffing
+  // CRN -> {subject, number, instructor}. Filled from the SPA's own responses.
+  const sections = new Map();
+  // instructor display name -> {subject, number}
+  const instructorCourse = new Map();
+
+  // instructor is an ARRAY of {id,name,email}: [{"name":"Lara Ruiz, Jorge H"}]
+  // It can also arrive as a bare string or a single object, so normalise all three.
+  function instructorNames(v) {
+    if (!v) return [];
+    if (typeof v === 'string') return [v];
+    if (Array.isArray(v)) return v.map(x => (typeof x === 'string' ? x : x && x.name)).filter(Boolean);
+    if (v.name) return [v.name];
+    return [];
+  }
+
+  function absorb(url, text) {
+    if (!/\/api\/.*regblocks|\/api\/term-data/.test(url)) return;
+    let d; try { d = JSON.parse(text); } catch (e) { return; }
+    const list = d.sections || d.currentSections || [];
+    const m = /subjects\/([A-Z]+)\/courses\/([0-9A-Z]+)/i.exec(url);
+    for (const s of list) {
+      if (!s.registrationNumber) continue;
+      const subject = s.subject || s.subjectId || (m && m[1]) || '';
+      const number  = s.course  || (m && m[2]) || '';
+      const names   = instructorNames(s.instructor);
+      sections.set(String(s.registrationNumber), { subject, number, instructors: names });
+      for (const n of names) {
+        // name -> course, so a decorated cell can be resolved without a CRN nearby
+        if (subject && number) instructorCourse.set(n.trim(), { subject, number });
+      }
+    }
+    log('absorbed', sections.size, 'sections,', instructorCourse.size, 'instructors');
+  }
+
+  const origFetch = window.fetch;
+  window.fetch = async function (...args) {
+    const res = await origFetch.apply(this, args);
+    try {
+      const url = typeof args[0] === 'string' ? args[0] : args[0].url;
+      if (url.includes('/api/')) res.clone().text().then(t => absorb(url, t)).catch(() => {});
+    } catch (e) { /* ignore */ }
+    return res;
+  };
+
+  const origOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (m, u, ...rest) {
+    this.addEventListener('load', () => { try { absorb(u, this.responseText); } catch (e) {} });
+    return origOpen.call(this, m, u, ...rest);
+  };
+
+  // ---------------------------------------------------------------- UI
+  // @run-at document-start means head/documentElement may not exist yet, so this
+  // is called from boot(), never at top level.
+  function addStyle(css) {
+    const host = document.head || document.documentElement;
+    if (!host) return;
+    const s = document.createElement('style'); s.textContent = css;
+    host.appendChild(s);
+  }
+  const CSS = (
+    '.tsh{display:inline-flex;gap:4px;margin-left:6px;vertical-align:middle;' +
+    'font:600 11px/1.4 system-ui}' +
+    '.tsh b{padding:1px 5px;border-radius:4px;color:#fff;white-space:nowrap}' +
+    '.tsh .g{background:#1a7f37}.tsh .y{background:#9a6700}.tsh .r{background:#b42318}' +
+    '.tsh .n{background:#57606a}' +
+    '.tsh a{text-decoration:none;color:inherit;display:inline-flex;gap:4px}' +
+    '.tsh a:hover b{filter:brightness(1.25);outline:1px solid rgba(0,0,0,.35)}' +
+    '.tsh-crn{display:block;margin-top:3px}' +
+    '.tsh-who{font:600 11px system-ui;color:#333;margin-right:2px}'
+  );
+
+  const grade = (v, good, bad) => v == null ? 'n' : (v >= good ? 'g' : v >= bad ? 'y' : 'r');
+  const f1 = (v) => (typeof v === 'number' ? v.toFixed(1) : '?');
+
+  function badge(r, a, dept, num) {
+    const el = document.createElement('span');
+    el.className = 'tsh';
+    const parts = [];
+    if (r) {
+      const link = 'https://www.ratemyprofessors.com/professor/' + r.legacyId;
+      parts.push('<a href="' + link + '" target="_blank" rel="noreferrer"><b class="' +
+        grade(r.avgRating, 4, 3) + '">*' + f1(r.avgRating) + ' (' + r.numRatings + ')</b></a>');
+      parts.push('<b class="' + grade(5 - r.avgDifficulty, 2.5, 1.5) + '">D' + f1(r.avgDifficulty) + '</b>');
+      if (r.wouldTakeAgainPercent > 0) {
+        parts.push('<b class="' + grade(r.wouldTakeAgainPercent, 70, 50) + '">' +
+          Math.round(r.wouldTakeAgainPercent) + '%</b>');
+      }
+    } else {
+      parts.push('<b class="n">no RMP</b>');
+    }
+    // Anex reads dept/number straight off the query string, so deep-link the course.
+    const anexUrl = dept && num
+      ? 'https://anex.us/grades/?dept=' + encodeURIComponent(dept) + '&number=' + encodeURIComponent(num)
+      : 'https://anex.us/grades/';
+    const anexLink = (inner, title) =>
+      '<a href="' + anexUrl + '" target="_blank" rel="noreferrer" title="' + title + '">' + inner + '</a>';
+
+    if (a) {
+      const tip = 'Anex grade distributions for ' + (dept || '') + ' ' + (num || '') +
+                  ' -- ' + a.prof + ', ' + a.n + ' sections, ' + a.tot + ' students';
+      let g = '<b class="' + grade(a.gpa, 3.3, 2.9) + '">GPA ' + a.gpa.toFixed(2) + '</b>';
+      if (a.aRate != null) g += '<b class="n">A ' + Math.round(a.aRate * 100) + '%</b>';
+      if (a.qRate) {
+        g += '<b class="' + grade(0.1 - a.qRate, 0.05, 0) + '">Q ' +
+             Math.round(a.qRate * 100) + '%</b>';
+      }
+      parts.push(anexLink(g, tip));
+    } else {
+      parts.push(anexLink('<b class="n">no grades</b>', 'Look up this course on Anex'));
+    }
+    el.innerHTML = parts.join('');
+    return el;
+  }
+
+  async function decorate(node, rawName, dept, num) {
+    const name = parseName(rawName);
+    if (!name) return;
+    node.dataset.tsh = '1';
+    const [r, byProf] = await Promise.all([
+      rmp(name),
+      dept ? anexCourse(dept, num) : Promise.resolve(null),
+    ]);
+    node.appendChild(badge(r, byProf ? anexMatch(byProf, name) : null, dept, num));
+  }
+
+  // Instructor cells: CRN-anchored first (precise), then "Last, First" pattern.
+  const NAME_RE = /^[A-Z][A-Za-z'.\- ]+,\s*[A-Z][A-Za-z'.\- ]*$/;
+  const LEAVES = 'td,span,div,p,li,strong,em';
+
+  const CRN_RE = /^\d{4,6}$/;
+
+  // The section-picker table has no Instructor column at all, so add one:
+  // its CRN cells let us look the professor up from the API payload we cached.
+  async function decorateCrn(el, info) {
+    el.dataset.tsh = '1';
+    const name = parseName(info.instructors[0]);
+    if (!name) return;
+    const [r, byProf] = await Promise.all([
+      rmp(name),
+      info.subject && info.number ? anexCourse(info.subject, info.number) : Promise.resolve(null),
+    ]);
+    const wrap = document.createElement('span');
+    wrap.className = 'tsh-crn';
+    const who = document.createElement('span');
+    who.className = 'tsh-who';
+    who.textContent = info.instructors.join('; ');
+    wrap.appendChild(who);
+    wrap.appendChild(badge(r, byProf ? anexMatch(byProf, name) : null, info.subject, info.number));
+    el.appendChild(wrap);
+  }
+
+  // Instructor names currently rendered by the SITE (ignoring anything we injected).
+  function visibleInstructorNames() {
+    const set = new Set();
+    for (const el of document.querySelectorAll(LEAVES)) {
+      if (el.children.length) continue;
+      if (el.closest('.tsh-crn') || el.closest('.tsh')) continue;
+      const t = el.textContent.trim();
+      if (t.length > 3 && t.length < 48 && instructorCourse.has(t)) set.add(t);
+    }
+    return set;
+  }
+
+  function scan() {
+    const onScreen = visibleInstructorNames();
+    for (const el of document.querySelectorAll(LEAVES)) {
+      if (el.children.length || el.dataset.tsh) continue;
+      if (el.closest('.tsh-crn') || el.closest('.tsh')) continue;  // our own output
+      const t = el.textContent.trim();
+
+      if (CRN_RE.test(t)) {                          // section table: CRN -> instructor
+        const info = sections.get(t);
+        if (!info || !info.instructors || !info.instructors.length) continue;
+        // the CRN also appears in a hidden a11y label, so dedupe per row
+        const row = el.closest('tr') || el.parentElement;
+        // Current Schedule prints "Instructor: Name" in a SEPARATE details row, so a
+        // row-scoped check misses it. If the name is on screen anywhere, that cell
+        // owns the badge and the CRN skips it -- otherwise the row gets two.
+        if (info.instructors.some(n => n && onScreen.has(n.trim()))) {
+          el.dataset.tsh = '1';
+          continue;
+        }
+        if (row && row.dataset.tshCrn === t) { el.dataset.tsh = '1'; continue; }
+        if (row) row.dataset.tshCrn = t;
+        decorateCrn(el, info);
+        continue;
+      }
+      if (t.length < 4 || t.length > 48) continue;
+
+      const hit = instructorCourse.get(t);           // exact instructor name from API
+      if (hit) { decorate(el, t, hit.subject, hit.number); continue; }
+      if (!NAME_RE.test(t)) continue;                // else must look like "Last, First"
+
+      const box = el.closest('table,section,article,form,div');
+      const ctx = /([A-Z]{2,4})\s*[- ]?\s*(\d{3}[A-Z]?)/.exec(box ? box.textContent : '');
+      decorate(el, t, ctx && ctx[1], ctx && ctx[2]);
+    }
+  }
+
+  let pending;
+  const observer = new MutationObserver(() => {
+    clearTimeout(pending);
+    pending = setTimeout(scan, 350);   // SPA rerenders constantly; debounce
+  });
+
+  function boot() {
+    addStyle(CSS);
+    observer.observe(document.body, { childList: true, subtree: true });
+    scan();
+    log('helper active');
+  }
+  if (document.body) boot();
+  else document.addEventListener('DOMContentLoaded', boot);
+})();
