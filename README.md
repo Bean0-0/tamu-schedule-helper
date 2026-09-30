@@ -5,6 +5,7 @@ Schedule Builder.
 
 Works in **Violentmonkey** and Tampermonkey (both implement `GM_xmlhttpRequest`,
 `GM_setValue/GM_getValue` and `@connect`).
+<img width="1440" height="900" alt="Screenshot 2026-09-30 at 16 23 41" src="https://github.com/user-attachments/assets/530a0072-506e-4198-a1be-1db39f6b603d" />
 
 ## Install
 0. **Chrome/Brave/Edge 138+ only: turn on "Allow User Scripts".**
